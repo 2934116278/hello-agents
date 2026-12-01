@@ -15,6 +15,7 @@ AGENT_SYSTEM_PROMPT = """
 - 没有可信的地理匹配时，直接 `Finish[查不到这个地方，请检查地名或补充省市。]`，不要查天气或景点。
 - 搜索工具报错时，说明暂时无法验证地点，不要说地点不存在。天气或景点工具报错时也不要编造结果。
 - 地点明确后，非深夜先查天气，再按天气查景点，最后一起回答。
+- 用户提供预算时，优先推荐免费或有资料表明门票在预算内的景点。票价没有核实就说明，不要保证整趟旅行不会超出预算。
 - 是否深夜以程序提供的电脑本地时间为准。深夜只查天气，不调用景点工具，不建议现在出门。
 
 # 输出格式要求:
@@ -36,6 +37,7 @@ Action的格式必须是以下之一：
 """
 
 
+import argparse
 from datetime import datetime
 from time import sleep
 from urllib.parse import quote
@@ -80,7 +82,7 @@ from dotenv import load_dotenv
 from tavily import TavilyClient
 from tavily.errors import TimeoutError as TavilyTimeoutError
 
-def get_attraction(city: str, weather: str) -> str:
+def get_attraction(city: str, weather: str, budget: int | None = None) -> str:
     """用 Tavily 查找景点资料，由主循环里的模型根据摘要组织回答。"""
     api_key = os.environ.get("TAVILY_API_KEY")
     if not api_key:
@@ -88,6 +90,8 @@ def get_attraction(city: str, weather: str) -> str:
 
     tavily = TavilyClient(api_key=api_key)
     query = f"'{city}' 在'{weather}'天气下最值得去的旅游景点推荐及理由"
+    if budget is not None:
+        query += f"；旅行预算 {budget} 元人民币，优先免费或可核实门票价格的景点"
     for attempt in range(2):
         try:
             response = tavily.search(query=query, search_depth="basic", max_results=4, timeout=20)
@@ -180,9 +184,18 @@ class OpenAICompatibleClient:
 
 import re
 
-# --- 1. 等待用户输入，再配置 LLM 客户端 ---
+# --- 1. 允许第二章传入需求；直接运行时仍然提示输入地点 ---
+parser = argparse.ArgumentParser(description="第一章旅行助手")
+parser.add_argument("--place", help="要查询的目的地；省略时在终端输入")
+parser.add_argument("--budget", type=int, help="旅行预算，单位为元人民币")
+args = parser.parse_args()
+if args.budget is not None and args.budget < 0:
+    parser.error("--budget 必须是非负整数")
+
 try:
-    place_input = input("请输入要查询的地点（例如：杭州、日本京都）：").strip()
+    place_input = (
+        args.place if args.place is not None else input("请输入要查询的地点（例如：杭州、日本京都）：")
+    ).strip()
 except (EOFError, KeyboardInterrupt):
     print("\n已取消查询。")
     raise SystemExit(0)
@@ -211,7 +224,12 @@ time_context = f"电脑本地时间：{local_time}；当前{'是' if is_late_nig
 prompt_history = [f"用户输入的地点：{place_input}", time_context]
 place_observation = None
 
-print(f"用户输入: {place_input}\n{time_context}\n" + "="*40)
+print(f"用户输入: {place_input}\n{time_context}")
+if args.budget is not None:
+    budget_context = f"用户提供的旅行预算：{args.budget} 元人民币。"
+    prompt_history.append(budget_context)
+    print(budget_context)
+print("=" * 40)
 
 # --- 3. 运行主循环 ---
 for i in range(6): # 地点、天气、景点、回答通常需要 4 轮，预留 2 轮纠错
@@ -273,6 +291,9 @@ for i in range(6): # 地点、天气、景点、回答通常需要 4 轮，预�
             if tool_name == "search_place" and place_observation is None:
                 # 第一次搜索用用户的原始输入，不能由模型提前替换成猜测。
                 kwargs = {"query": place_input}
+            elif tool_name == "get_attraction":
+                # 使用用户确认的预算，不能由模型改写。
+                kwargs["budget"] = args.budget
             try:
                 observation = available_tools[tool_name](**kwargs)
             except TypeError:
